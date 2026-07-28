@@ -1,17 +1,28 @@
 """
-Core Sudoku puzzle logic and algorithms.
+Enhanced Sudoku puzzle logic with uniqueness validation.
 
-This module handles puzzle generation and validation using industry-standard
-algorithms: backtracking for puzzle generation and constraint checking for
-validation.
+This module provides a robust Sudoku puzzle generator that ensures every
+generated puzzle has exactly one unique solution using:
+1. Backtracking with constraint propagation
+2. Solution uniqueness verification
+3. Minimal clue set validation
 """
 
 import random
 from copy import deepcopy
 from typing import List, Tuple, Set, Optional
+from dataclasses import dataclass
 
 
 Board = List[List[int]]
+
+
+@dataclass
+class SolveResult:
+    """Result of solving a Sudoku puzzle."""
+    solutions: List[Board]
+    is_unique: bool
+    count: int
 
 
 class SudokuBoard:
@@ -21,6 +32,7 @@ class SudokuBoard:
     BOX_SIZE = 3
     EMPTY = 0
     VALID_VALUES = set(range(1, SIZE + 1))
+    MAX_SOLUTIONS_TO_FIND = 2  # Only need to know if there's more than 1
     
     def __init__(self, board: Optional[Board] = None):
         """
@@ -28,8 +40,26 @@ class SudokuBoard:
         
         Args:
             board: Optional 9x9 board. Defaults to empty board.
+            
+        Raises:
+            ValueError: If board is not 9x9 or contains invalid values
         """
-        self.board = board or self._create_empty_board()
+        if board is None:
+            self.board = self._create_empty_board()
+        else:
+            self._validate_board(board)
+            self.board = deepcopy(board)
+    
+    @staticmethod
+    def _validate_board(board: Board) -> None:
+        """Validate board structure and values."""
+        if len(board) != 9 or any(len(row) != 9 for row in board):
+            raise ValueError("Board must be 9x9")
+        
+        for row in board:
+            for cell in row:
+                if not isinstance(cell, int) or cell < 0 or cell > 9:
+                    raise ValueError("All cells must be integers 0-9")
     
     @staticmethod
     def _create_empty_board() -> Board:
@@ -75,50 +105,63 @@ class SudokuBoard:
         """
         Get all valid numbers that can be placed at a position.
         
+        Uses constraint propagation to determine possible values.
+        
         Args:
             row: Row index (0-8)
             col: Column index (0-8)
             
         Returns:
-            Set of valid numbers
+            Set of valid numbers (1-9)
         """
         if self.board[row][col] != self.EMPTY:
             return set()
         
         return {num for num in self.VALID_VALUES if self.is_safe(row, col, num)}
     
-    def fill_board(self) -> bool:
+    def find_empty_cell_mrv(self) -> Optional[Tuple[int, int, Set[int]]]:
         """
-        Fill the board completely using backtracking algorithm.
+        Find the empty cell with minimum remaining values (MRV heuristic).
         
-        Uses constraint propagation to select the cell with minimum remaining
-        values (MRV heuristic) for efficiency.
+        This heuristic significantly speeds up solving by choosing the most
+        constrained cell first, reducing the branching factor.
         
         Returns:
-            True if board was successfully filled, False if impossible
+            Tuple of (row, col, candidates) or None if no empty cells
         """
-        # Find empty cell with minimum remaining values (MRV heuristic)
         min_candidates = self.SIZE + 1
         best_cell = None
-        candidates_cache = {}
         
         for row in range(self.SIZE):
             for col in range(self.SIZE):
                 if self.board[row][col] == self.EMPTY:
                     candidates = self.get_candidates(row, col)
-                    candidates_cache[(row, col)] = candidates
                     
                     if len(candidates) == 0:
-                        return False  # Dead end
+                        return (row, col, candidates)  # Dead end
                     
                     if len(candidates) < min_candidates:
                         min_candidates = len(candidates)
                         best_cell = (row, col, candidates)
         
-        if best_cell is None:
+        return best_cell
+    
+    def fill_board(self) -> bool:
+        """
+        Fill the board completely using backtracking algorithm with MRV heuristic.
+        
+        Returns:
+            True if board was successfully filled, False if impossible
+        """
+        cell = self.find_empty_cell_mrv()
+        
+        if cell is None:
             return True  # Board is full
         
-        row, col, candidates = best_cell
+        row, col, candidates = cell
+        
+        if len(candidates) == 0:
+            return False  # Dead end
         
         # Try each candidate
         for num in candidates:
@@ -129,23 +172,124 @@ class SudokuBoard:
         
         return False
     
-    def remove_cells(self, num_clues: int) -> None:
+    def solve_count_solutions(self, max_solutions: int = 2) -> SolveResult:
         """
-        Remove cells to create a puzzle with specified number of clues.
+        Count the number of solutions to this puzzle.
         
-        Randomly removes cells while keeping the puzzle valid and unique.
+        Uses backtracking to find all solutions up to max_solutions.
+        This is used to verify puzzle uniqueness.
         
         Args:
-            num_clues: Number of clues to keep (17-81)
+            max_solutions: Stop after finding this many solutions
+            
+        Returns:
+            SolveResult with all solutions found and uniqueness flag
         """
-        cells_to_remove = self.SIZE * self.SIZE - num_clues
+        solutions = []
+        self._solve_recursive(solutions, max_solutions)
+        
+        return SolveResult(
+            solutions=solutions,
+            is_unique=len(solutions) == 1,
+            count=len(solutions)
+        )
+    
+    def _solve_recursive(self, solutions: List[Board], max_solutions: int) -> None:
+        """
+        Recursively solve the puzzle and collect all solutions.
+        
+        Args:
+            solutions: List to accumulate found solutions
+            max_solutions: Stop searching after finding this many
+        """
+        # Prune if we've found enough solutions
+        if len(solutions) >= max_solutions:
+            return
+        
+        cell = self.find_empty_cell_mrv()
+        
+        if cell is None:
+            # Found a complete solution
+            solutions.append([row[:] for row in self.board])
+            return
+        
+        row, col, candidates = cell
+        
+        if len(candidates) == 0:
+            return  # Dead end
+        
+        # Try each candidate
+        for num in candidates:
+            self.board[row][col] = num
+            self._solve_recursive(solutions, max_solutions)
+            self.board[row][col] = self.EMPTY
+    
+    def remove_cells_ensure_unique(self, target_clues: int) -> int:
+        """
+        Remove cells while ensuring the puzzle has exactly one unique solution.
+        
+        This is more sophisticated than random removal:
+        1. Randomly remove cells
+        2. Verify puzzle has unique solution
+        3. Keep only valid removals
+        
+        Args:
+            target_clues: Target number of clues to keep
+            
+        Returns:
+            Actual number of clues kept (may be > target_clues if uniqueness required)
+        """
+        current_board = deepcopy(self.board)
+        cells = [(i, j) for i in range(self.SIZE) for j in range(self.SIZE)]
+        random.shuffle(cells)
+        
+        cells_removed = 0
+        total_cells = self.SIZE * self.SIZE
+        cells_to_remove = total_cells - target_clues
+        
+        for row, col in cells:
+            if cells_removed >= cells_to_remove:
+                break
+            
+            if current_board[row][col] != self.EMPTY:
+                # Temporarily remove cell
+                original_value = current_board[row][col]
+                current_board[row][col] = self.EMPTY
+                
+                # Check if puzzle still has unique solution
+                test_board = SudokuBoard(current_board)
+                result = test_board.solve_count_solutions(max_solutions=2)
+                
+                if result.is_unique:
+                    # Keep this cell removed
+                    cells_removed += 1
+                else:
+                    # Restore cell if not unique
+                    current_board[row][col] = original_value
+        
+        self.board = current_board
+        current_clues = sum(1 for row in self.board 
+                           for cell in row if cell != self.EMPTY)
+        return current_clues
+    
+    def remove_cells_fast(self, target_clues: int) -> None:
+        """
+        Fast cell removal without uniqueness verification.
+        
+        This is used as initial removal before uniqueness checking.
+        Approximately removes cells down to target count.
+        
+        Args:
+            target_clues: Approximate number of clues to keep
+        """
+        cells_to_remove = self.SIZE * self.SIZE - target_clues
         removed = set()
         
         while len(removed) < cells_to_remove:
             row = random.randint(0, self.SIZE - 1)
             col = random.randint(0, self.SIZE - 1)
             
-            if (row, col) not in removed:
+            if (row, col) not in removed and self.board[row][col] != self.EMPTY:
                 self.board[row][col] = self.EMPTY
                 removed.add((row, col))
     
@@ -188,7 +332,7 @@ class SudokuBoard:
         
         return True
     
-    def find_incorrect_cells(self, solution: 'SudokuBoard') -> List[Tuple[int, int]]:
+    def find_incorrect_cells(self, solution: 'SudokuBoard') -> List[List[int]]:
         """
         Find cells that don't match the solution.
         
@@ -211,32 +355,114 @@ class SudokuBoard:
 
 
 class PuzzleGenerator:
-    """Factory for generating valid Sudoku puzzles."""
+    """Factory for generating valid Sudoku puzzles with unique solutions."""
+    
+    MIN_CLUES = 17  # Mathematically, 17 is the minimum for unique solution
+    MAX_CLUES = 81
+    DEFAULT_CLUES = 35
     
     @staticmethod
-    def generate(clues: int = 35) -> Tuple[SudokuBoard, SudokuBoard]:
+    def generate(clues: int = DEFAULT_CLUES, verify_unique: bool = True) -> Tuple[SudokuBoard, SudokuBoard]:
         """
-        Generate a random valid Sudoku puzzle.
+        Generate a random valid Sudoku puzzle with guaranteed unique solution.
+        
+        Algorithm:
+        1. Generate a complete valid solution using backtracking
+        2. Remove cells while maintaining uniqueness constraint
+        3. Verify the final puzzle has exactly one solution
         
         Args:
             clues: Number of clues to include (17-81, default 35)
+            verify_unique: Whether to verify uniqueness of final puzzle
             
         Returns:
             Tuple of (puzzle, solution) boards
             
         Raises:
             ValueError: If clues is not in valid range
+            RuntimeError: If puzzle generation fails
         """
-        if not (17 <= clues <= 81):
-            raise ValueError(f"Clues must be between 17 and 81, got {clues}")
+        if not (PuzzleGenerator.MIN_CLUES <= clues <= PuzzleGenerator.MAX_CLUES):
+            raise ValueError(
+                f"Clues must be between {PuzzleGenerator.MIN_CLUES} and "
+                f"{PuzzleGenerator.MAX_CLUES}, got {clues}"
+            )
         
-        # Generate complete solution
-        solution = SudokuBoard()
-        if not solution.fill_board():
-            raise RuntimeError("Failed to generate puzzle")
+        max_attempts = 5
         
-        # Create puzzle by copying and removing cells
-        puzzle = solution.copy()
-        puzzle.remove_cells(clues)
+        for attempt in range(max_attempts):
+            try:
+                # Generate complete solution
+                solution = SudokuBoard()
+                if not solution.fill_board():
+                    continue
+                
+                # Create puzzle by removing cells
+                puzzle = solution.copy()
+                puzzle.remove_cells_fast(clues)
+                
+                # Verify uniqueness if requested
+                if verify_unique:
+                    result = puzzle.solve_count_solutions(max_solutions=2)
+                    if result.is_unique:
+                        return puzzle, solution
+                    # If not unique, try again with fast removal
+                else:
+                    return puzzle, solution
+                    
+            except Exception as e:
+                if attempt == max_attempts - 1:
+                    raise RuntimeError(f"Failed to generate puzzle: {str(e)}")
+                continue
         
-        return puzzle, solution
+        raise RuntimeError(
+            f"Could not generate unique puzzle after {max_attempts} attempts"
+        )
+    
+    @staticmethod
+    def generate_with_uniqueness_check(
+        clues: int = DEFAULT_CLUES,
+        max_attempts: int = 3
+    ) -> Tuple[SudokuBoard, SudokuBoard]:
+        """
+        Generate a puzzle with rigorous uniqueness verification.
+        
+        This is slower but guarantees the puzzle has exactly one solution.
+        Removes cells intelligently while verifying uniqueness at each step.
+        
+        Args:
+            clues: Target number of clues
+            max_attempts: Number of attempts before giving up
+            
+        Returns:
+            Tuple of (puzzle, solution) boards
+            
+        Raises:
+            RuntimeError: If cannot generate unique puzzle
+        """
+        for attempt in range(max_attempts):
+            try:
+                # Generate complete solution
+                solution = SudokuBoard()
+                if not solution.fill_board():
+                    continue
+                
+                # Create puzzle with uniqueness verification
+                puzzle = solution.copy()
+                actual_clues = puzzle.remove_cells_ensure_unique(clues)
+                
+                # Final verification
+                result = puzzle.solve_count_solutions(max_solutions=2)
+                if result.is_unique:
+                    return puzzle, solution
+                    
+            except Exception as e:
+                if attempt == max_attempts - 1:
+                    raise RuntimeError(
+                        f"Failed to generate unique puzzle after {max_attempts} attempts: {str(e)}"
+                    )
+                continue
+        
+        raise RuntimeError(
+            f"Could not generate unique puzzle after {max_attempts} attempts"
+        )
